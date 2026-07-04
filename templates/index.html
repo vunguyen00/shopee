@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shopee Local Assistant</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div>
+        <p class="eyebrow">LOCAL AUTOMATION</p>
+        <h1>Shopee Assistant</h1>
+        <p class="subtitle">Quét ưu đãi và chuyển đổi link Affiliate ngay trên Edge của bạn.</p>
+      </div>
+      <span class="local-pill"><i></i> Chỉ chạy local</span>
+    </header>
+
+    <section class="card links-card">
+      <div class="section-title">
+        <div><span class="step">01</span><h2>Danh sách trang</h2></div>
+        <span id="linkCount">{{ data.links|length }} link</span>
+      </div>
+      <p>Mỗi dòng một link. Có thể nhập mô tả theo dạng <code>ShopeeVIP: https://shopee.vn/m/VoucherXtra</code>.</p>
+      <textarea id="links" rows="7" spellcheck="false">{% for item in data.links %}{{ item.name }}: {{ item.url }}{% if not loop.last %}
+{% endif %}{% endfor %}</textarea>
+      <button class="secondary" onclick="saveLinks()">Lưu danh sách</button>
+    </section>
+
+    <section class="workflow">
+      <article class="card action-card">
+        <span class="step">02</span>
+        <h2>Quét ưu đãi & tạo Custom Link</h2>
+        <p>Mở các mục “Điều kiện”, đọc mức giảm rồi chuyển URL qua Affiliate. Kết quả chỉ giữ trong phiên chạy hiện tại.</p>
+        <button onclick="runAction('/api/scan', this, renderVouchers)">Quét và chuyển đổi</button>
+      </article>
+      <article class="card action-card accent-card">
+        <span class="step">03</span>
+        <h2>Tạo link Affiliate</h2>
+        <p>Tự chia theo nhóm tối đa 5 link, lấy link và lưu kết quả sau khi chuyển đổi.</p>
+        <button onclick="runAction('/api/affiliate', this, renderAffiliate)">Chuyển đổi tất cả</button>
+      </article>
+    </section>
+
+    <div id="status" class="status" hidden></div>
+
+    <section class="results-grid">
+      <article class="card result-card">
+        <div class="section-title">
+          <div><h2>Ưu đãi phiên hiện tại</h2></div>
+          <div class="result-actions">
+            <span id="voucherCount">{{ data.vouchers|length }}</span>
+            <button class="copy-all" onclick="copyAllVouchers()">Chép tất cả</button>
+            <button class="delete-all" onclick="clearVouchers()">Xóa tất cả</button>
+          </div>
+        </div>
+        <div id="vouchers" class="result-list"></div>
+      </article>
+      <article class="card result-card">
+        <div class="section-title">
+          <div><h2>Link Affiliate</h2></div>
+          <div class="result-actions">
+            <span id="affiliateCount">{{ data.affiliate_links|length }}</span>
+            <button class="copy-all" onclick="copyAllAffiliate()">Chép tất cả</button>
+            <button class="delete-all" onclick="clearAffiliate()">Xóa tất cả</button>
+          </div>
+        </div>
+        <div id="affiliate" class="result-list"></div>
+      </article>
+    </section>
+  </main>
+
+  <script>
+    const initialVouchers = {{ data.vouchers|tojson }};
+    const initialAffiliate = {{ data.affiliate_links|tojson }};
+    let currentVouchers = initialVouchers;
+    let currentAffiliate = initialAffiliate;
+
+    function escapeHtml(value) {
+      const node = document.createElement('div');
+      node.textContent = value || '';
+      return node.innerHTML;
+    }
+
+    async function copyRichLinks(rows) {
+      const validRows = rows.filter(row => row.url);
+      const plainText = validRows.map(row => `${row.label ? `${row.label}: ` : ''}${row.url}`).join('\n');
+      const htmlText = validRows.map(row => {
+        const label = row.label ? `${escapeHtml(row.label)}: ` : '';
+        const url = escapeHtml(row.url);
+        return `<div>${label}<a href="${url}">${url}</a></div>`;
+      }).join('');
+      if (!plainText) throw new Error('Chưa có link nào để sao chép.');
+      if (window.ClipboardItem && navigator.clipboard.write) {
+        const item = new ClipboardItem({
+          'text/plain': new Blob([plainText], {type: 'text/plain'}),
+          'text/html': new Blob([htmlText], {type: 'text/html'})
+        });
+        await navigator.clipboard.write([item]);
+      } else {
+        await navigator.clipboard.writeText(plainText);
+      }
+      return validRows.length;
+    }
+
+    function showStatus(message, ok = true, requiresAuth = false) {
+      const box = document.getElementById('status');
+      box.hidden = false;
+      box.className = `status ${requiresAuth ? 'auth' : (ok ? 'success' : 'error')}`;
+      box.textContent = message;
+    }
+
+    async function post(url, body = {}) {
+      const response = await fetch(url, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) {
+        const error = new Error(data.message || 'Thao tác không thành công');
+        error.requiresAuth = Boolean(data.requires_auth);
+        throw error;
+      }
+      return data;
+    }
+
+    async function saveLinks() {
+      try {
+        const text = document.getElementById('links').value;
+        const data = await post('/api/links', {links: text});
+        document.getElementById('linkCount').textContent = `${data.links.length} link`;
+        showStatus('Đã lưu danh sách link.');
+      } catch (error) { showStatus(error.message, false, error.requiresAuth); }
+    }
+
+    async function runAction(url, button, callback) {
+      const oldText = button.textContent;
+      const actionButtons = document.querySelectorAll('.workflow button');
+      actionButtons.forEach(value => { value.disabled = true; });
+      button.textContent = 'Đang xử lý…';
+      showStatus('Edge đang chạy tác vụ. Vui lòng không đóng cửa sổ trình duyệt.');
+      try {
+        const data = await post(url);
+        if (callback) callback(data);
+        showStatus(data.message || 'Đã hoàn tất tác vụ.');
+      } catch (error) { showStatus(error.message, false, error.requiresAuth); }
+      finally {
+        actionButtons.forEach(value => { value.disabled = false; });
+        button.textContent = oldText;
+      }
+    }
+
+    function renderVouchers(payload) {
+      const items = Array.isArray(payload) ? payload : payload.vouchers || [];
+      currentVouchers = items;
+      document.getElementById('voucherCount').textContent = items.length;
+      document.getElementById('vouchers').innerHTML = items.length ? items.map(item => `
+        <div class="result-item">
+          <strong>${escapeHtml(item.label || '')}: ${item.affiliate_url ? `<a href="${escapeHtml(item.affiliate_url)}" target="_blank" rel="noopener">${escapeHtml(item.affiliate_url)}</a>` : '[chưa lấy được custom link]'}</strong>
+          <span>${escapeHtml(item.description)}</span>
+          <div class="item-actions">
+            <button class="copy" data-voucher-copy-id="${escapeHtml(item.id)}">Chép dòng</button>
+            <button class="delete-item" data-voucher-id="${escapeHtml(item.id)}">Xóa</button>
+          </div>
+        </div>`).join('') : '<p class="empty">Chưa có ưu đãi nào trong phiên.</p>';
+      document.querySelectorAll('[data-voucher-copy-id]').forEach(button => {
+        button.onclick = async () => {
+          const item = currentVouchers.find(value => value.id === button.dataset.voucherCopyId);
+          if (item) await copyRichLinks([{label: item.label, url: item.affiliate_url}]);
+        };
+      });
+      document.querySelectorAll('[data-voucher-id]').forEach(button => {
+        button.onclick = () => deleteVoucher(button.dataset.voucherId);
+      });
+    }
+
+    async function copyAllVouchers() {
+      try {
+        const count = await copyRichLinks(currentVouchers.map(item => ({label: item.label, url: item.affiliate_url})));
+        showStatus(`Đã chép ${count} ưu đãi có định dạng link.`);
+      } catch (error) {
+        showStatus(error.message || 'Trình duyệt chưa cấp quyền truy cập clipboard.', false);
+      }
+    }
+
+    async function deleteVoucher(id) {
+      try {
+        const data = await post('/api/vouchers/delete', {id});
+        renderVouchers(data);
+        showStatus(data.message);
+      } catch (error) { showStatus(error.message, false); }
+    }
+
+    async function clearVouchers() {
+      if (!confirm('Xóa toàn bộ ưu đãi trong phiên hiện tại?')) return;
+      try {
+        const data = await post('/api/vouchers/clear');
+        renderVouchers(data);
+        showStatus(data.message);
+      } catch (error) { showStatus(error.message, false); }
+    }
+
+    function renderAffiliate(payload) {
+      const items = Array.isArray(payload) ? payload : payload.affiliate_links || [];
+      currentAffiliate = items;
+      document.getElementById('affiliateCount').textContent = items.length;
+      document.getElementById('affiliate').innerHTML = items.length ? items.map(item => `
+        <div class="result-item">
+          <strong>${item.name ? `${escapeHtml(item.name)}: ` : ''}${item.affiliate_url ? `<a href="${escapeHtml(item.affiliate_url)}" target="_blank" rel="noopener">${escapeHtml(item.affiliate_url)}</a>` : 'Chưa đọc được link từ popup'}</strong>
+          <span><a class="source-link" href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener">${escapeHtml(item.source_url)}</a></span>
+          <div class="item-actions">
+            ${item.affiliate_url ? `<button class="copy" data-affiliate-copy-source="${escapeHtml(item.source_url)}">Chép link</button>` : ''}
+            <button class="delete-item" data-affiliate-source="${escapeHtml(item.source_url)}">Xóa</button>
+          </div>
+        </div>`).join('') : '<p class="empty">Chưa có link Affiliate.</p>';
+      document.querySelectorAll('[data-affiliate-copy-source]').forEach(button => {
+        button.onclick = async () => {
+          const item = currentAffiliate.find(value => value.source_url === button.dataset.affiliateCopySource);
+          if (item) await copyRichLinks([{label: item.name, url: item.affiliate_url}]);
+        };
+      });
+      document.querySelectorAll('[data-affiliate-source]').forEach(button => {
+        button.onclick = () => deleteAffiliate(button.dataset.affiliateSource);
+      });
+    }
+
+    async function copyAllAffiliate() {
+      try {
+        const count = await copyRichLinks(currentAffiliate.map(item => ({label: item.name, url: item.affiliate_url})));
+        showStatus(`Đã chép ${count} link Affiliate, mỗi link một dòng.`);
+      } catch (error) {
+        showStatus(error.message || 'Trình duyệt chưa cấp quyền truy cập clipboard.', false);
+      }
+    }
+
+    async function deleteAffiliate(sourceUrl) {
+      try {
+        const data = await post('/api/affiliate/delete', {source_url: sourceUrl});
+        renderAffiliate(data);
+        showStatus(data.message);
+      } catch (error) { showStatus(error.message, false); }
+    }
+
+    async function clearAffiliate() {
+      if (!confirm('Xóa toàn bộ link Affiliate đã lưu?')) return;
+      try {
+        const data = await post('/api/affiliate/clear');
+        renderAffiliate(data);
+        showStatus(data.message);
+      } catch (error) { showStatus(error.message, false); }
+    }
+
+    renderVouchers(initialVouchers);
+    renderAffiliate(initialAffiliate);
+  </script>
+</body>
+</html>
